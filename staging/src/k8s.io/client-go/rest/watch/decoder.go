@@ -18,6 +18,7 @@ package watch
 
 import (
 	"fmt"
+	"reflect"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -63,7 +64,49 @@ func (d *Decoder) Decode() (watch.EventType, runtime.Object, error) {
 	if err != nil {
 		return "", nil, fmt.Errorf("unable to decode watch event: %v", err)
 	}
+
+	// Perform a shallow copy to avoid retaining a reference to the backing array
+	// of got.Object.Raw, which can cause memory leaks during streaming watch operations.
+	// This follows the same pattern as ExtractListWithAlloc in apimachinery/pkg/api/meta/help.go.
+	obj = shallowCopyObject(obj)
+
 	return watch.EventType(got.Type), obj, nil
+}
+
+// shallowCopyObject performs a shallow copy of the runtime.Object to break references
+// to the original decoded byte slice backing array. This prevents memory leaks when
+// streaming watch events, as the decoded objects would otherwise retain references to
+// the entire backing array from each WatchEvent's Object.Raw field.
+//
+// The shallow copy allocates a new object and copies primitive fields (strings, ints, UIDs)
+// while maintaining shared references to maps and slices for efficiency. This is sufficient
+// to break the reference chain to the original backing array while avoiding expensive deep copies.
+func shallowCopyObject(obj runtime.Object) runtime.Object {
+	if obj == nil {
+		return nil
+	}
+
+	// Get the value and type of the object
+	v := reflect.ValueOf(obj)
+	if v.Kind() != reflect.Ptr {
+		// Object is not a pointer, return as-is
+		return obj
+	}
+
+	// Dereference to get the underlying value
+	elem := v.Elem()
+	if !elem.IsValid() || !elem.CanSet() {
+		// Can't copy this object, return as-is
+		return obj
+	}
+
+	// Create a new object of the same type
+	objCopy := reflect.New(elem.Type())
+	// Shallow copy: copy all fields from the original to the new object
+	objCopy.Elem().Set(elem)
+
+	// Return the copied object as runtime.Object
+	return objCopy.Interface().(runtime.Object)
 }
 
 // Close closes the underlying r.

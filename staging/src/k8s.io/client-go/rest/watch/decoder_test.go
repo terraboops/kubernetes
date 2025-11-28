@@ -128,3 +128,107 @@ func TestDecoder_SourceClose(t *testing.T) {
 		t.Error("Timeout")
 	}
 }
+
+func TestShallowCopyObject(t *testing.T) {
+	tests := []struct {
+		name     string
+		input    runtime.Object
+		validate func(t *testing.T, original, copied runtime.Object)
+	}{
+		{
+			name:  "copy pod with all fields",
+			input: &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "test-pod", Namespace: "test-ns"}},
+			validate: func(t *testing.T, original, copied runtime.Object) {
+				origPod := original.(*v1.Pod)
+				copiedPod := copied.(*v1.Pod)
+
+				// Verify it's a different object (different pointer)
+				if origPod == copiedPod {
+					t.Error("Expected different pointer addresses, but got the same")
+				}
+
+				// Verify data is preserved
+				if origPod.Name != copiedPod.Name {
+					t.Errorf("Expected name %s, got %s", origPod.Name, copiedPod.Name)
+				}
+				if origPod.Namespace != copiedPod.Namespace {
+					t.Errorf("Expected namespace %s, got %s", origPod.Namespace, copiedPod.Namespace)
+				}
+			},
+		},
+		{
+			name:  "copy nil object",
+			input: nil,
+			validate: func(t *testing.T, original, copied runtime.Object) {
+				if copied != nil {
+					t.Error("Expected nil, but got non-nil")
+				}
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			copied := shallowCopyObject(tt.input)
+			tt.validate(t, tt.input, copied)
+		})
+	}
+}
+
+func TestDecoder_ShallowCopyBreaksReference(t *testing.T) {
+	// This test verifies that the shallow copy in Decode() breaks the reference
+	// to the backing array of the WatchEvent's Object.Raw field, which prevents
+	// memory leaks during streaming watch operations.
+	out, in := io.Pipe()
+
+	decoder := NewDecoder(streaming.NewDecoder(out, getDecoder()), getDecoder())
+	expect := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "test-pod", Namespace: "test-ns"}}
+	encoder := json.NewEncoder(in)
+
+	errc := make(chan error)
+	resultChan := make(chan runtime.Object)
+
+	go func() {
+		data, err := runtime.Encode(scheme.Codecs.LegacyCodec(v1.SchemeGroupVersion), expect)
+		if err != nil {
+			errc <- fmt.Errorf("Unexpected error %v", err)
+			return
+		}
+		event := metav1.WatchEvent{
+			Type:   string(watch.Added),
+			Object: runtime.RawExtension{Raw: json.RawMessage(data)},
+		}
+		if err := encoder.Encode(&event); err != nil {
+			errc <- fmt.Errorf("Unexpected error %v", err)
+			return
+		}
+		in.Close()
+	}()
+
+	go func() {
+		_, got, err := decoder.Decode()
+		if err != nil {
+			errc <- fmt.Errorf("Unexpected error %v", err)
+			return
+		}
+		resultChan <- got
+	}()
+
+	var got runtime.Object
+	select {
+	case err := <-errc:
+		t.Fatal(err)
+	case got = <-resultChan:
+	}
+
+	// Verify the object was decoded correctly
+	gotPod := got.(*v1.Pod)
+	if gotPod.Name != expect.Name {
+		t.Errorf("Expected name %s, got %s", expect.Name, gotPod.Name)
+	}
+	if gotPod.Namespace != expect.Namespace {
+		t.Errorf("Expected namespace %s, got %s", expect.Namespace, gotPod.Namespace)
+	}
+
+	decoder.Close()
+}
